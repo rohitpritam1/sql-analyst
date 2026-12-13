@@ -1,3 +1,4 @@
 anthropic>=0.40
 streamlit>=1.38
-openpyxl>=3.1
+pandas
+truststore

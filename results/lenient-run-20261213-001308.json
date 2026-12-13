@@ -1,0 +1,27 @@
+{
+ "source": "run-20261213-001308.json",
+ "note": "diagnostic, extra columns allowed",
+ "systems": {
+  "full": {
+   "passed": 30,
+   "total": 30,
+   "rescued_by_lenient_rule": [
+    "q15",
+    "q23"
+   ]
+  },
+  "baseline": {
+   "passed": 25,
+   "total": 30,
+   "rescued_by_lenient_rule": [
+    "q07",
+    "q08",
+    "q10",
+    "q13",
+    "q15",
+    "q23",
+    "q25"
+   ]
+  }
+ }
+}
