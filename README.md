@@ -1,4 +1,4 @@
-# Ask Your Data in Plain English: 29/30 test questions right, against 23/30 for the same model asked once with the option to decline
+# Ask Your Data in Plain English: as accurate as a one-shot prompt that may decline (30/30 each when extra columns are allowed), with exact answer shape and honest declines
 
 **Personal demonstration project.**
 
@@ -8,9 +8,9 @@ A business person wants a number from the database and does not write SQL. Can t
 
 ## Recommendation
 
-- **Ship the full prompt for self-serve questions on a clean schema, with the SQL shown next to every answer.** The decline option and the "return only the columns asked" rule do the work. The one-shot baseline gets the same answers right, in a different shape (30/30 for both on the lenient check).
+- **Ship the full prompt for self-serve questions on a clean schema, with the SQL shown next to every answer.** The decline option and the "return only the columns asked" rule do the work. A one-shot baseline that may decline finds the same answers, in a different shape (30/30 for both on the lenient check). The strict score of 29/30 against 23/30 measures that shape, not extra accuracy.
 - **Do not pay for a repair loop yet.** It was never used in 30 questions. Keep it as a safety net, not as a feature.
-- **Effort and cost:** one model call per question. 30 questions cost USD 0.136 at API list prices through the command line tool, which is USD 4.52 per 1,000 questions, or USD 45 a month at 10,000 questions a month.
+- **Effort and cost:** one model call per question to produce the query. 30 questions cost USD 0.136 at API list prices through the command line tool, which is USD 4.52 per 1,000 questions, or USD 45 a month at 10,000 questions a month. The app makes a second call to write the plain-English sentence, which is not in these figures, so its running cost is higher.
 - **Revisit if** the schema grows past what fits in the prompt, the model changes, or the weekly frozen-set re-run shows the decline rate or the miss rate moving. Money decisions still get an analyst check.
 
 ## Data
@@ -38,7 +38,7 @@ Scoring is plain code, no AI judge:
 Three systems, same model and schema:
 - **Full system.** Decline option, a rule to return only the columns asked, read-only run, up to 2 repairs.
 - **Baseline, SQL only.** One query, no way to say "the data cannot answer this". This is what a team gets from pasting a schema into a chat box and running what comes back.
-- **Baseline, may decline.** The same one shot, with a decline option added and nothing else. Added on 14 Dec 2026 because the SQL-only baseline has no way to refuse except inside a SELECT (see below).
+- **Baseline, may decline.** The same one shot, with a decline option added and nothing else. Added on 14 Dec 2026 (IST) because the SQL-only baseline has no way to refuse except inside a SELECT (see below).
 
 One correction after the first run. The reference SQL for q23 ("Which playlist contains the most tracks?") used `LIMIT 1`, but two playlists are both named Music with 3290 tracks, so the frozen answer kept one of two tied rows. The corrected answer is in `eval/expected_v2.json` (change recorded in `eval/gold_fixes.json`). `python eval/check_gold.py` now flags any reference query with a tie at its LIMIT cut. q23 is the only one.
 
@@ -54,14 +54,15 @@ Models: `claude-sonnet-5-5`, run through the Claude Code command line tool (`--b
 | Unanswerable (must decline) | 5 | 5 | 5 | 0 |
 | **Total** | **30** | **29** | **23** | **18** |
 
-The fair comparison is the middle column: **29/30 for the full system against 23/30 for the same model asked once with the option to decline.**
+The fair comparison is the middle column. Strictly scored it is 29/30 against 23/30, but all seven baseline misses are extra columns. **On the lenient check that allows extra columns it is 30/30 against 30/30, so accuracy is tied and the difference is answer shape.**
 
 What the table shows:
 - **The decline gap was mostly a format effect.** The SQL-only baseline has no way to refuse except inside a query. For q26, q27, q29 and q30 it returned a SELECT whose text says the data cannot answer the question (for example `SELECT 'Cannot be calculated: the Customer table has no birth date or age column ...'`). Only q28 was a real wrong answer (purchases, labelled as a stand-in for plays). Count those four refusals and the SQL-only baseline scores 22/30, not 18 (field `baseline_text_declines_counted` in the results file). Give the baseline a decline option and it declines all five.
 - **The remaining 6-point gap is answer shape.** The baseline's seven misses on answerable questions (q07, q08, q10, q13, q15, q23, q25) all add a column such as an id or a revenue figure next to the answer. The full system's prompt says "return only the columns the question asks for", and the strict rule rewards that. On `eval/lenient_check.py`, which allows extra columns and rows, the result is **30/30 full, 30/30 baseline that may decline, 25/30 SQL only** (`results/lenient-run-20261213-230837.json`).
 - **The full system's one miss is q15**, where it returned the revenue next to each genre name. A reasonable answer that the strict rule rejects.
 - **The repair step never ran.** Every full-system answer took one attempt, so in this evaluation the full system is a one-shot query with a better prompt and a decline option.
-- **"Return only the columns asked" is the line that earns the 6 points,** and the strict rule rewards it. Treat 29 vs 23 as a measure of output discipline, not of SQL ability.
+- **"Return only the columns asked" is the line that earns the 6 points,** and the strict rule rewards it. Treat 29 vs 23 as a measure of output discipline, not of SQL ability. Some extra columns are more useful than the frozen answer: for q23 the baseline adds the playlist id, which tells apart the two playlists both named Music.
+- **The prompt was written by the person who wrote the questions.** The test set was committed (4 Dec 2026) before the agent code, and the prompt rules (columns asked only, list all tied rows, date functions) were written knowing the question types and the format of the reference SQL. The test set is therefore not held out from the prompt design, and the 6 points partly measure agreement between the prompt and the author's own answer format.
 
 ### Run history
 
@@ -99,8 +100,9 @@ Answer: USA, 523.06. Question "What is the average age of our customers?" gets a
 
 - Chinook is small and clean: 11 tables, sensible names, no missing keys. Real warehouses are messier and results here will not carry over.
 - 30 questions written by the author. One question moving changes the score by 3 points. This shows the method works on this database, not an accuracy figure for yours.
-- Strict scoring penalises format (extra columns), and most of the gap between the systems is format. The lenient diagnostic shows how much.
-- The q23 reference answer was wrong and was fixed after the first run. A reference answer found wrong after the fact is a sign others could be, although all 25 reference queries re-run to their frozen answers and `check_gold.py` finds no other tie.
+- Strict scoring penalises format (extra columns), and all of the gap between the systems is format. The lenient diagnostic shows it.
+- The prompt was written after the questions and the reference answers, and its rules match the format of those answers. Every change after the first run (the q23 fix, the second baseline) also helped the full system or was neutral for it.
+- The q23 reference answer was wrong and was fixed after the first run. A reference answer found wrong after the fact is a sign others could be, although all 25 reference queries re-run to their frozen answers and `check_gold.py` finds no other tie. That tool only sees ties in numeric output columns, so 8 of the 11 reference queries with a LIMIT are not fully covered by it. A manual check of the sort values found no other tie.
 - The 5 unanswerable questions are obvious gaps. Subtler ones (a column that looks right but means something else) are not tested.
 - One model, one run each (the second run in the history is a cache replay, not a new run). No repeat runs, so run-to-run variation is unmeasured.
 - The 60 first-run calls did not record the exact model id, only the alias `sonnet`.

@@ -147,7 +147,7 @@ def baseline(question: str, conn, schema: str, allow_decline: bool = False) -> R
     except ValueError:
         res.reason = "model reply was not valid JSON"
         return res
-    if obj.get("action") == "decline":
+    if allow_decline and obj.get("action") == "decline":
         res.status, res.reason = "declined", obj.get("reason") or "Not answerable from this database."
         return res
     if not obj.get("sql"):
