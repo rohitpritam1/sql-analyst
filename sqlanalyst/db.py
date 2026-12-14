@@ -6,12 +6,19 @@ from pathlib import Path
 from .fetch import DB_PATH
 
 MAX_ROWS = 200
-_WRITE = re.compile(r"\b(insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum|reindex)\b", re.I)
+_ALLOWED = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
+
+
+def _authorizer(action, *_):
+    """Let SQLite itself refuse anything that is not a plain read (no writes, PRAGMA, ATTACH)."""
+    return sqlite3.SQLITE_OK if action in _ALLOWED else sqlite3.SQLITE_DENY
 
 
 def connect(path: Path = DB_PATH) -> sqlite3.Connection:
     # mode=ro: the database file itself refuses writes, whatever the SQL says
-    return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    conn.execute("pragma query_only = on")
+    return conn
 
 
 def schema_text(conn: sqlite3.Connection, sample_rows: int = 2) -> str:
@@ -49,12 +56,13 @@ def run_query(conn: sqlite3.Connection, sql: str, max_rows: int = MAX_ROWS):
         raise QueryError("Only one statement is allowed.")
     if not re.match(r"^(select|with)\b", s, re.I):
         raise QueryError("Only SELECT queries are allowed.")
-    if _WRITE.search(s):
-        raise QueryError("Query contains a write or admin keyword.")
+    conn.set_authorizer(_authorizer)
     try:
         cur = conn.execute(s)
         rows = cur.fetchmany(max_rows + 1)
     except sqlite3.Error as e:
         raise QueryError(str(e)) from e
+    finally:
+        conn.set_authorizer(None)
     cols = [d[0] for d in cur.description or []]
     return cols, rows[:max_rows]

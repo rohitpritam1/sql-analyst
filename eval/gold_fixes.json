@@ -1,0 +1,16 @@
+{
+ "q23": {
+  "problem": "gold_sql used LIMIT 1 on a tie: playlists 1 and 8 are both named Music with 3290 tracks, so the frozen answer kept one of two tied rows",
+  "gold_sql": "select p.Name, count(*) as n from PlaylistTrack pt join Playlist p on p.PlaylistId = pt.PlaylistId group by pt.PlaylistId having n = (select max(k) from (select count(*) as k from PlaylistTrack group by PlaylistId)) order by pt.PlaylistId",
+  "answer": [
+   [
+    "Music",
+    3290
+   ],
+   [
+    "Music",
+    3290
+   ]
+  ]
+ }
+}

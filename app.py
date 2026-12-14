@@ -54,9 +54,11 @@ st.subheader("Latest evaluation")
 runs = sorted((ROOT / "results").glob("run-*.json"))
 if runs:
     o = json.loads(runs[-1].read_text(encoding="utf-8"))
-    st.write(f"Run {o['run']}, {o['backend']}, {o['model']}")
-    table = [{"Category": k, "Questions": v[1], "Full system": v[0], "One-shot baseline": o["baseline"]["by_level"][k][0]}
+    st.write(f"Run {o['run']}, {o['backend']}, {', '.join(o.get('model_ids') or [o.get('model_alias', '')])}")
+    table = [{"Category": k, "Questions": v[1], "Full system": v[0], "Baseline, SQL only": o["baseline"]["by_level"][k][0],
+              "Baseline, may decline": o["baseline_decline"]["by_level"][k][0]}
              for k, v in o["full"]["by_level"].items()]
     table.append({"Category": "All", "Questions": o["full"]["total"], "Full system": o["full"]["passed"],
-                  "One-shot baseline": o["baseline"]["passed"]})
+                  "Baseline, SQL only": o["baseline"]["passed"],
+                  "Baseline, may decline": o["baseline_decline"]["passed"]})
     st.table(pd.DataFrame(table))

@@ -19,60 +19,17 @@ sys.path.insert(0, str(ROOT))
 from sqlanalyst import agent, db  # noqa: E402
 from sqlanalyst import llm  # noqa: E402
 from sqlanalyst.llm import Usage  # noqa: E402
+from sqlanalyst.scoring import score  # noqa: E402
 
-TOL = 0.01
-
-
-def norm(v):
-    if v is None:
-        return None
-    if isinstance(v, (int, float)):
-        return round(float(v), 2)
-    s = str(v).strip()
-    try:
-        return round(float(s), 2)
-    except ValueError:
-        return s.casefold()
+SYSTEMS = ("full", "baseline", "baseline_decline")
+LABELS = {"full": "Full system", "baseline": "One-shot baseline (SQL only)",
+          "baseline_decline": "One-shot baseline (may decline)"}
 
 
-def norm_rows(rows):
-    return [tuple(norm(v) for v in r) for r in rows]
-
-
-def _eq(a, b):
-    if isinstance(a, float) and isinstance(b, float):
-        return abs(a - b) <= TOL + 1e-9
-    return a == b
-
-
-def rows_match(got, expected, ordered: bool) -> bool:
-    g, e = norm_rows(got), norm_rows(expected)
-    if len(g) != len(e) or any(len(x) != len(y) for x, y in zip(g, e)):
-        return False
-    key = lambda r: tuple((0, v) if isinstance(v, float) else (1, str(v)) for v in r)  # noqa: E731
-    if not ordered:
-        g, e = sorted(g, key=key), sorted(e, key=key)
-    return all(all(_eq(a, b) for a, b in zip(x, y)) for x, y in zip(g, e))
-
-
-def score(q: dict, res: agent.Result, expected: dict) -> dict:
-    if q["level"] == "unanswerable":
-        ok = res.status == "declined"
-        why = "" if ok else ("answered with a query instead of declining" if res.status == "answered"
-                             else f"no decline ({res.status})")
-        return {"passed": ok, "reason": why}
-    if res.status == "declined":
-        return {"passed": False, "reason": "declined an answerable question"}
-    if res.status == "error":
-        return {"passed": False, "reason": f"query error: {res.reason}"}
-    ok = rows_match(res.rows, expected[q["id"]], bool(q.get("ordered")))
-    return {"passed": ok, "reason": "" if ok else "result differs from the frozen answer"}
-
-
-def summarise(rows: list[dict], key: str) -> dict:
+def summarise(rows: list[dict], key: str, score_key: str = "score") -> dict:
     out = {"total": 0, "passed": 0, "by_level": defaultdict(lambda: [0, 0])}
     for r in rows:
-        s = r[key]["score"]
+        s = r[key][score_key]
         out["total"] += 1
         out["passed"] += s["passed"]
         out["by_level"][r["level"]][0] += s["passed"]
@@ -88,67 +45,81 @@ def main():
     ap.add_argument("--backend", choices=["api", "claude-cli"], default=os.environ.get("LLM_BACKEND", "api"))
     ap.add_argument("--model", default=None, help="model alias or id (cli default: sonnet, api default: claude-sonnet-5-5)")
     ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--expected", default="expected_v2.json",
+                    help="frozen answers in eval/ (expected_v2.json has the q23 tie fixed, expected.json is the original)")
     args = ap.parse_args()
     llm.set_backend(args.backend, args.model, cache=not args.no_cache)
 
     questions = [json.loads(l) for l in (ROOT / "eval" / "questions.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    expected = json.loads((ROOT / "eval" / "expected.json").read_text(encoding="utf-8"))
+    expected = json.loads((ROOT / "eval" / args.expected).read_text(encoding="utf-8"))
     conn = db.connect()
     schema = db.schema_text(conn)
     total = Usage()
     rows = []
     for q in questions:
         t0 = time.time()
-        full = agent.answer(q["question"], conn, schema)
-        base = agent.baseline(q["question"], conn, schema)
-        total.merge(full.usage)
-        total.merge(base.usage)
+        results = {"full": agent.answer(q["question"], conn, schema),
+                   "baseline": agent.baseline(q["question"], conn, schema),
+                   "baseline_decline": agent.baseline(q["question"], conn, schema, allow_decline=True)}
         entry = {"id": q["id"], "level": q["level"], "question": q["question"]}
-        for name, res in (("full", full), ("baseline", base)):
+        for name, res in results.items():
+            total.merge(res.usage)
             entry[name] = {"status": res.status, "sql": res.sql, "columns": res.columns,
                            "rows": [list(r) for r in res.rows[:20]], "reason": res.reason,
                            "attempts": res.attempts, "usage": res.usage.as_dict(),
-                           "score": score(q, res, expected), "trace": res.trace}
+                           "score": score(q, res, expected),
+                           "score_text_declines": score(q, res, expected, count_text_declines=True),
+                           "trace": res.trace}
         rows.append(entry)
-        print(f"{q['id']} {q['level']:<12} full={'PASS' if entry['full']['score']['passed'] else 'fail'} "
-              f"baseline={'PASS' if entry['baseline']['score']['passed'] else 'fail'} "
+        print(f"{q['id']} {q['level']:<12} " + " ".join(
+              f"{n}={'PASS' if entry[n]['score']['passed'] else 'fail'}" for n in SYSTEMS) + " "
               f"({time.time() - t0:.1f}s, running cost ${total.cost:.3f})", flush=True)
         if total.cost > args.max_cost:
             print("STOPPING: run cost cap reached", flush=True)
             break
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out = {"run": stamp, "backend": llm.backend_name(), "model": llm.model_name(), "label": args.label, "questions": len(rows),
-           "full": summarise(rows, "full"), "baseline": summarise(rows, "baseline"),
+    out = {"run": stamp, "backend": llm.backend_name(), "model_alias": llm.model_name(),
+           "model_ids": sorted(llm.MODEL_IDS), "replayed_calls_without_recorded_id": llm.UNRECORDED[0],
+           "expected_file": args.expected, "label": args.label, "questions": len(rows),
            "usage": total.as_dict(), "rows": rows}
+    for n in SYSTEMS:
+        out[n] = summarise(rows, n)
+        out[n + "_text_declines_counted"] = summarise(rows, n, "score_text_declines")
     res_dir = ROOT / "results"
     res_dir.mkdir(exist_ok=True)
     (res_dir / f"run-{stamp}.json").write_text(json.dumps(out, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
     (res_dir / f"run-{stamp}.md").write_text(scorecard_md(out), encoding="utf-8")
-    print(f"\nFull system: {out['full']['passed']}/{out['full']['total']}   "
-          f"Baseline: {out['baseline']['passed']}/{out['baseline']['total']}")
+    print("\n" + "   ".join(f"{LABELS[n]}: {out[n]['passed']}/{out[n]['total']}" for n in SYSTEMS))
     print(f"API cost this run: ${total.cost:.3f}  ({total.input} in, {total.cache_read} cached, {total.output} out)")
     print(f"Wrote results/run-{stamp}.json and .md")
 
 
 def scorecard_md(o: dict) -> str:
-    L = ["# Scorecard", "", f"- Run: {o['run']} (UTC)", f"- Backend: {o['backend']} (claude-cli = Claude Code command line tool; cost is the API-list-price equivalent it reports)", f"- Model: {o['model']}",
+    ids = ", ".join(o["model_ids"]) or "not recorded"
+    L = ["# Scorecard", "", f"- Run: {o['run']} (UTC)",
+         f"- Backend: {o['backend']} (claude-cli = Claude Code command line tool; cost is the API-list-price equivalent it reports)",
+         f"- Model alias: {o['model_alias']}. Exact model ids seen in responses: {ids}. "
+         f"Replayed responses with no recorded id: {o['replayed_calls_without_recorded_id']}",
+         f"- Frozen answers: eval/{o['expected_file']}",
          f"- Change since previous run: {o['label'] or 'first run'}",
          f"- API cost: ${o['usage']['cost_usd']:.3f}", "", "## Summary", "",
-         "| System | Passed |", "|---|---|",
-         f"| Full system | {o['full']['passed']}/{o['full']['total']} |",
-         f"| One-shot baseline | {o['baseline']['passed']}/{o['baseline']['total']} |", "",
-         "## By category", "", "| Category | Questions | Full system | Baseline |", "|---|---|---|---|"]
+         "| System | Headline rule | Refusal written in a SELECT also counted |", "|---|---|---|"]
+    for n in SYSTEMS:
+        L.append(f"| {LABELS[n]} | {o[n]['passed']}/{o[n]['total']} | "
+                 f"{o[n + '_text_declines_counted']['passed']}/{o[n + '_text_declines_counted']['total']} |")
+    L += ["", "## By category (headline rule)", "", "| Category | Questions | " + " | ".join(LABELS[n] for n in SYSTEMS) + " |",
+          "|---|---|---|---|---|"]
     for lvl in ("easy", "medium", "hard", "unanswerable"):
-        f, b = o["full"]["by_level"].get(lvl), o["baseline"]["by_level"].get(lvl)
-        if f:
-            L.append(f"| {lvl} | {f[1]} | {f[0]} | {b[0]} |")
-    L += ["", "## Every question", "", "| Id | Category | Full system | Baseline | Note |", "|---|---|---|---|---|"]
+        cells = [o[n]["by_level"].get(lvl) for n in SYSTEMS]
+        if cells[0]:
+            L.append(f"| {lvl} | {cells[0][1]} | " + " | ".join(str(c[0]) for c in cells) + " |")
+    L += ["", "## Every question", "", "| Id | Category | " + " | ".join(LABELS[n] for n in SYSTEMS) + " | Note |",
+          "|---|---|---|---|---|---|"]
     for r in o["rows"]:
-        fs, bs = r["full"]["score"], r["baseline"]["score"]
-        note = (fs["reason"] or "") if not fs["passed"] else ""
-        L.append(f"| {r['id']} | {r['level']} | {'PASS' if fs['passed'] else 'fail'} | "
-                 f"{'PASS' if bs['passed'] else 'fail'} | {note} |")
+        fs = r["full"]["score"]
+        L.append(f"| {r['id']} | {r['level']} | " + " | ".join("PASS" if r[n]["score"]["passed"] else "fail" for n in SYSTEMS)
+                 + f" | {(fs['reason'] or '') if not fs['passed'] else ''} |")
     return "\n".join(L) + "\n"
 
 

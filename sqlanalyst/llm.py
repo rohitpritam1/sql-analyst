@@ -23,6 +23,9 @@ CLI_MODEL = "sonnet"
 # USD per million tokens for the api backend (assumed list prices: input 3, output 15, cache write 1.25x, read 0.1x)
 PRICE_IN, PRICE_OUT, PRICE_CACHE_WRITE, PRICE_CACHE_READ = 3.0, 15.0, 3.75, 0.30
 
+MODEL_IDS: set = set()   # exact model ids seen in the responses used by this process (cli backend)
+UNRECORDED = [0]        # replayed responses from before ids were recorded
+
 _state = {"backend": os.environ.get("LLM_BACKEND", "api"), "model": None, "client": None, "cache": True}
 
 
@@ -85,7 +88,7 @@ def _api(system: str, prompt: str, model: str, max_tokens: int):
     u = r.usage
     usage = {"input": u.input_tokens or 0, "output": u.output_tokens or 0,
              "cache_write": getattr(u, "cache_creation_input_tokens", 0) or 0,
-             "cache_read": getattr(u, "cache_read_input_tokens", 0) or 0}
+             "cache_read": getattr(u, "cache_read_input_tokens", 0) or 0, "model_ids": [r.model]}
     cost = (usage["input"] * PRICE_IN + usage["output"] * PRICE_OUT + usage["cache_write"] * PRICE_CACHE_WRITE
             + usage["cache_read"] * PRICE_CACHE_READ) / 1e6
     return "".join(b.text for b in r.content if b.type == "text"), usage, cost
@@ -102,8 +105,19 @@ def _claude_exe() -> str:
 
 
 def _cli(system: str, prompt: str, model: str, max_tokens: int):
+    import tempfile
+    # the system prompt goes through a file: a multi-line --system-prompt argument is mangled on the Windows command line
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
+        tf.write(system)
+    try:
+        return _cli_call(tf.name, prompt, model)
+    finally:
+        os.unlink(tf.name)
+
+
+def _cli_call(system_file: str, prompt: str, model: str):
     cmd = [_claude_exe(), "-p", "--output-format", "json", "--model", model, "--tools", "", "--setting-sources", "",
-           "--strict-mcp-config", "--no-session-persistence", "--system-prompt", system]
+           "--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", system_file]
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     last = None
     for attempt in range(3):  # retry on non-zero exit or bad JSON
@@ -121,6 +135,7 @@ def _cli(system: str, prompt: str, model: str, max_tokens: int):
             usage = {"input": u.get("input_tokens", 0), "output": u.get("output_tokens", 0),
                      "cache_write": u.get("cache_creation_input_tokens", 0),
                      "cache_read": u.get("cache_read_input_tokens", 0)}
+            usage["model_ids"] = sorted(o.get("modelUsage", {}))
             return o["result"], usage, float(o.get("total_cost_usd", 0.0))
         except Exception as e:  # noqa: BLE001
             last = e
@@ -128,15 +143,19 @@ def _cli(system: str, prompt: str, model: str, max_tokens: int):
 
 
 def complete(system: str, prompt: str, model: str | None = None, max_tokens: int = 800):
-    """Return (text, usage dict, cost_usd). Cached responses cost 0 and are marked cached."""
+    """Return (text, usage dict, cost_usd). A cached response returns the cost of the original call, so run totals stay API-equivalent."""
     backend, model = _state["backend"], model or model_name()
     key = hashlib.sha256(json.dumps([backend, model, system, prompt]).encode("utf-8")).hexdigest()
     f = CACHE_DIR / f"{key}.json"
     if _state["cache"] and f.exists():
         d = json.loads(f.read_text(encoding="utf-8"))
         # replayed from disk: report the cost the original call had, so run totals stay API-equivalent
+        ids = d["usage"].get("model_ids")
+        MODEL_IDS.update(ids or [])
+        UNRECORDED[0] += 0 if ids else (backend == "claude-cli")
         return d["text"], d["usage"], d["cost_usd"]
     text, usage, cost = (_api if backend == "api" else _cli)(system, prompt, model, max_tokens)
+    MODEL_IDS.update(usage.get("model_ids", []))
     if _state["cache"]:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps({"text": text, "usage": usage, "cost_usd": cost, "backend": backend, "model": model},

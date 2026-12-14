@@ -38,6 +38,16 @@ Rules:
 - Sort the rows when the question asks for a ranking.
 """
 
+BASELINE_DECLINE_SYSTEM = """You write SQLite queries.
+
+DATABASE SCHEMA
+{schema}
+
+Write one SQLite query that answers the user's question. If the schema does not hold the data the question needs, decline instead. Reply with one JSON object and nothing else, in one of two forms:
+  {{"action": "sql", "sql": "<one SELECT statement>"}}
+  {{"action": "decline", "reason": "<one sentence on what data is missing>"}}
+"""
+
 BASELINE_SYSTEM = """You write SQLite queries.
 
 DATABASE SCHEMA
@@ -101,10 +111,13 @@ def answer(question: str, conn, schema: str, summary: bool = False) -> Result:
         except ValueError:
             res.status, res.reason = "error", "model reply was not valid JSON"
             return res
-        if obj.get("action") == "decline" or not obj.get("sql"):
+        if obj.get("action") == "decline":
             res.status, res.reason = "declined", obj.get("reason") or "Not answerable from this database."
             res.sql = None
             break
+        if not obj.get("sql"):
+            res.status, res.reason = "error", "model reply had no SQL and no decline"
+            return res
         res.sql = obj["sql"]
         cols, rows, err = _run(conn, res.sql)
         if err is None:
@@ -119,18 +132,26 @@ def answer(question: str, conn, schema: str, summary: bool = False) -> Result:
     return res
 
 
-def baseline(question: str, conn, schema: str) -> Result:
-    """One shot: schema + question, one query, run once. No decline option, no repair."""
+def baseline(question: str, conn, schema: str, allow_decline: bool = False) -> Result:
+    """One shot: schema + question, one query, run once. No repair.
+
+    allow_decline=False: the original baseline, SQL only, no way to say "the data cannot answer this".
+    allow_decline=True: the same one shot, but the model may decline with a reason.
+    """
     res = Result(question, "error", attempts=1)
-    text = ask(BASELINE_SYSTEM.format(schema=schema), [{"role": "user", "content": question}], res.usage)
+    system = (BASELINE_DECLINE_SYSTEM if allow_decline else BASELINE_SYSTEM).format(schema=schema)
+    text = ask(system, [{"role": "user", "content": question}], res.usage)
     res.trace.append({"reply": text})
     try:
         obj = extract_json(text)
     except ValueError:
-        res.status, res.reason = "declined", "no SQL in reply"
+        res.reason = "model reply was not valid JSON"
+        return res
+    if obj.get("action") == "decline":
+        res.status, res.reason = "declined", obj.get("reason") or "Not answerable from this database."
         return res
     if not obj.get("sql"):
-        res.status, res.reason = "declined", "no SQL in reply"
+        res.reason = "model reply had no SQL"
         return res
     res.sql = obj["sql"]
     cols, rows, err = _run(conn, res.sql)
